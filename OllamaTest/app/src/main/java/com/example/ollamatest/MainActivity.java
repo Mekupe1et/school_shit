@@ -22,32 +22,39 @@ import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 
+import com.ollama4school.Ollama4School;
+import com.ollama4school.OllamaOkHttpClient;
+
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class MainActivity extends AppCompatActivity {
     private static final String PREFERENCES = "ollama_chat";
-    private static final String DEFAULT_SERVER = "http://10.0.2.2:11434";
-    private static final String DEFAULT_MODEL = "lfm2.5:8b";
+    private static final String DEFAULT_SERVER = "auto";
     private static final String LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK";
+    private static final String SYSTEM_PROMPT =
+            "You are a patient, helpful tutor for school students. Explain ideas clearly and encourage learning.";
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private final List<OllamaOkHttpClient.Message> history = new ArrayList<>();
 
     private EditText serverUrlInput;
     private EditText modelInput;
     private EditText messageInput;
     private Button connectButton;
     private Button sendButton;
+    private Button newChatButton;
+    private Button stopButton;
     private TextView statusText;
     private LinearLayout messagesContainer;
     private ScrollView messagesScroll;
     private ActivityResultLauncher<String> localNetworkPermissionLauncher;
     private Runnable pendingNetworkAction;
+    private Ollama4School ollama;
+    private String connectedServer;
+    private String connectedModel;
     private boolean busy;
+    private boolean generating;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -79,17 +86,21 @@ public class MainActivity extends AppCompatActivity {
         messageInput = findViewById(R.id.messageInput);
         connectButton = findViewById(R.id.connectButton);
         sendButton = findViewById(R.id.sendButton);
+        newChatButton = findViewById(R.id.newChatButton);
+        stopButton = findViewById(R.id.stopButton);
         statusText = findViewById(R.id.statusText);
         messagesContainer = findViewById(R.id.messagesContainer);
         messagesScroll = findViewById(R.id.messagesScroll);
 
         SharedPreferences preferences = getSharedPreferences(PREFERENCES, MODE_PRIVATE);
         serverUrlInput.setText(preferences.getString("server", DEFAULT_SERVER));
-        modelInput.setText(preferences.getString("model", DEFAULT_MODEL));
+        modelInput.setText(preferences.getString("model", ""));
 
         addMessage(getString(R.string.welcome_message), false);
         connectButton.setOnClickListener(v -> testConnection());
         sendButton.setOnClickListener(v -> sendMessage());
+        newChatButton.setOnClickListener(v -> startNewChat());
+        stopButton.setOnClickListener(v -> stopGeneration());
         messageInput.setOnEditorActionListener((view, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_SEND) {
                 sendMessage();
@@ -112,15 +123,22 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void connectToServer(String server) {
-        saveSettings(server, modelInput.getText().toString().trim());
+        String model = modelInput.getText().toString().trim();
+        saveSettings(server, model);
         setBusy(true);
         showStatus(getString(R.string.status_connecting), false);
         executor.execute(() -> {
             try {
-                String version = new OllamaOkHttpClient(server).version();
+                Ollama4School client = createClient(server, model);
+                ollama = client;
+                connectedServer = server;
+                connectedModel = client.getModel();
+                saveSettings(server, connectedModel);
                 runOnUiThread(() -> {
+                    modelInput.setText(client.getModel());
                     setBusy(false);
-                    showStatus(getString(R.string.status_connected, version), false);
+                    showStatus(getString(R.string.status_connected,
+                            client.getModel(), client.getServers().size()), false);
                 });
             } catch (IOException e) {
                 runOnUiThread(() -> {
@@ -143,11 +161,6 @@ public class MainActivity extends AppCompatActivity {
         }
 
         String model = modelInput.getText().toString().trim();
-        if (model.isEmpty()) {
-            showStatus(getString(R.string.error_model_required), true);
-            modelInput.requestFocus();
-            return;
-        }
 
         String prompt = messageInput.getText().toString().trim();
         if (prompt.isEmpty()) return;
@@ -159,40 +172,43 @@ public class MainActivity extends AppCompatActivity {
         saveSettings(server, model);
         messageInput.setText("");
         addMessage(prompt, true);
-        history.add(OllamaOkHttpClient.Message.user(prompt));
         setBusy(true);
+        generating = true;
+        updateStopButton();
         showStatus(getString(R.string.status_generating, model), false);
 
-        List<OllamaOkHttpClient.Message> requestHistory = new ArrayList<>(history);
         StringBuilder answer = new StringBuilder();
         TextView answerView = addMessage("", false);
         executor.execute(() -> {
             try {
-                OllamaOkHttpClient.Reply reply = new OllamaOkHttpClient(server).chatStream(
-                        model,
-                        requestHistory,
-                        new OllamaOkHttpClient.StreamListener() {
-                            @Override
-                            public void onContent(String token) {
-                                runOnUiThread(() -> {
-                                    answer.append(token);
-                                    answerView.setText(answer);
-                                    scrollToBottom();
-                                });
-                            }
-                        });
+                Ollama4School client = getOrConnect(server, model);
+                if (model.isEmpty()) {
+                    saveSettings(server, client.getModel());
+                    runOnUiThread(() -> modelInput.setText(client.getModel()));
+                }
+                runOnUiThread(() ->
+                        showStatus(getString(R.string.status_generating, client.getModel()), false));
+                OllamaOkHttpClient.Reply reply = client.askStream(prompt, token ->
+                        runOnUiThread(() -> {
+                            answer.append(token);
+                            answerView.setText(answer);
+                            scrollToBottom();
+                        }));
                 runOnUiThread(() -> {
-                    if (answer.length() == 0) {
+                    if (answer.length() == 0 && !reply.content.isEmpty()) {
+                        answer.append(reply.content);
+                        answerView.setText(answer);
+                    } else if (answer.length() == 0) {
                         answerView.setText(getString(R.string.empty_answer));
                     }
-                    history.add(OllamaOkHttpClient.Message.assistant(reply.content));
+                    generating = false;
+                    updateStopButton();
                     setBusy(false);
                     showStatus(getString(R.string.status_ready), false);
                     scrollToBottom();
                 });
             } catch (IOException e) {
                 runOnUiThread(() -> {
-                    if (history.size() > 0) history.remove(history.size() - 1);
                     String error = getString(R.string.error_request_failed, errorMessage(e));
                     if (answer.length() == 0) {
                         answerView.setText(error);
@@ -201,12 +217,57 @@ public class MainActivity extends AppCompatActivity {
                         answer.append("\n\n").append(error);
                         answerView.setText(answer);
                     }
+                    generating = false;
+                    updateStopButton();
                     setBusy(false);
                     showStatus(getString(R.string.status_request_failed), true);
                     scrollToBottom();
                 });
             }
         });
+    }
+
+    private Ollama4School getOrConnect(String server, String model) throws IOException {
+        if (ollama == null || !server.equals(connectedServer) || !model.equals(connectedModel)) {
+            Ollama4School client = createClient(server, model);
+            ollama = client;
+            connectedServer = server;
+            connectedModel = client.getModel();
+        }
+        return ollama;
+    }
+
+    private Ollama4School createClient(String server, String model) throws IOException {
+        Ollama4School client = "auto".equalsIgnoreCase(server)
+                ? Ollama4School.connect(this)
+                : Ollama4School.connect(this, server);
+        client.setSystemPrompt(SYSTEM_PROMPT);
+        if (!model.isEmpty()) {
+            client.setModel(model);
+        }
+        return client;
+    }
+
+    private void startNewChat() {
+        if (busy) return;
+        if (ollama != null) {
+            ollama.reset();
+        }
+        messagesContainer.removeAllViews();
+        addMessage(getString(R.string.welcome_message), false);
+        showStatus(getString(R.string.status_ready), false);
+    }
+
+    private void stopGeneration() {
+        if (generating && ollama != null) {
+            ollama.cancel();
+            stopButton.setEnabled(false);
+            showStatus(getString(R.string.status_stopping), false);
+        }
+    }
+
+    private void updateStopButton() {
+        stopButton.setEnabled(generating && ollama != null);
     }
 
     private void runWithLocalNetworkPermission(Runnable action) {
@@ -224,6 +285,9 @@ public class MainActivity extends AppCompatActivity {
 
     private String getServerUrl() {
         String value = serverUrlInput.getText().toString().trim();
+        if (value.isEmpty() || "auto".equalsIgnoreCase(value)) {
+            return "auto";
+        }
         Uri uri = Uri.parse(value);
         String scheme = uri.getScheme();
         if (value.isEmpty() || uri.getHost() == null
@@ -266,8 +330,11 @@ public class MainActivity extends AppCompatActivity {
         busy = value;
         connectButton.setEnabled(!value);
         sendButton.setEnabled(!value);
+        newChatButton.setEnabled(!value);
         sendButton.setAlpha(value ? 0.6f : 1f);
         connectButton.setAlpha(value ? 0.6f : 1f);
+        newChatButton.setAlpha(value ? 0.6f : 1f);
+        updateStopButton();
     }
 
     private void showStatus(String text, boolean error) {
